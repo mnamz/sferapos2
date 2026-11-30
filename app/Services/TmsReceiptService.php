@@ -54,7 +54,7 @@ class TmsReceiptService
         return [
             'ReceiptNo'           => (string) $order->id,
             'ReceiptDateAndTime2' => $order->created_at->format('Y-m-d H:i:s'),
-            'SubTotal'            => (float) $order->subtotal,
+            'SubTotal'            => $grandTotal,
             'DiscountPercent'     => (float) $discountPercent,
             'DiscountAmount'      => (float) $order->discount,
             'GstPercent'          => $settings ? (float) $settings->tax_percentage : 0.0,
