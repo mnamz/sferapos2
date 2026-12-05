@@ -128,6 +128,12 @@ php artisan myinvois:push-queue
 # Check daily sales (scheduled command)
 php artisan check:daily-sales
 
+# Preview a day's TMS receipt payload in the log without sending it
+php artisan sales:check-daily --date=2026-12-04 --dry-run
+
+# TMS log lines (payloads, responses, and the outcome of each daily run) go to
+# storage/logs/tms-YYYY-MM.log, one file per month, via the "tms" log channel.
+
 # Push hourly sales to Tangent (scheduled hourly; idempotent, void-aware)
 php artisan tangent:push-sales
 

@@ -6,6 +6,7 @@ use App\Models\Order;
 use App\Models\ShopSettings;
 use App\Services\TmsReceiptService;
 use Carbon\Carbon;
+use Carbon\Exceptions\InvalidFormatException;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 
@@ -16,7 +17,9 @@ class CheckDailySalesCommand extends Command
      *
      * @var string
      */
-    protected $signature = 'sales:check-daily';
+    protected $signature = 'sales:check-daily
+        {--date= : Consolidate this KL date instead of today (YYYY-MM-DD)}
+        {--dry-run : Build and log the payload without sending it to TMS}';
 
     /**
      * The console command description.
@@ -30,66 +33,101 @@ class CheckDailySalesCommand extends Command
      */
     public function handle(): int
     {
-        $today = Carbon::today('Asia/Kuala_Lumpur');
+        $dateOption = (string) $this->option('date');
+
+        if ($dateOption !== '') {
+            try {
+                $date = Carbon::createFromFormat('!Y-m-d', $dateOption, 'Asia/Kuala_Lumpur');
+            } catch (InvalidFormatException) {
+                $date = false;
+            }
+
+            // Carbon rolls an impossible date such as 2026-02-30 over to the next month
+            if ($date === false || $date->format('Y-m-d') !== $dateOption) {
+                $this->error('Invalid date. Use --date=YYYY-MM-DD.');
+
+                return Command::FAILURE;
+            }
+        } else {
+            $date = Carbon::today('Asia/Kuala_Lumpur');
+        }
+
+        $dryRun = (bool) $this->option('dry-run');
+        $log = Log::channel('tms');
 
         // Only non-deleted (non-cancelled) orders count as finalized sales
-        $orders = Order::whereDate('created_at', $today)->get();
+        $orders = Order::whereDate('created_at', $date)->get();
         $orderCount = $orders->count();
 
-        $this->info("Consolidating sales for {$today->format('Y-m-d')}");
+        $this->info("Consolidating sales for {$date->format('Y-m-d')}");
         $this->info("Finalized orders: {$orderCount}");
 
         try {
             $tmsService = app(TmsReceiptService::class);
 
-            if (!$tmsService->isEnabled()) {
+            // A dry run never calls TMS, so it does not need the Authorization token
+            if (!$tmsService->isEnabled() && !$dryRun) {
                 $this->error('TMS Receipt Service is not enabled (missing authorization token).');
-                Log::warning('Daily sales check: TMS service not enabled', [
-                    'date' => $today->format('Y-m-d'),
+                $log->warning('Daily sales check: TMS service not enabled', [
+                    'date' => $date->format('Y-m-d'),
                 ]);
                 return Command::FAILURE;
+            }
+
+            $receipts = $orderCount === 0
+                ? [$this->buildDummyReceiptPayload($date)]
+                : $orders->map(fn (Order $order) => $tmsService->buildReceiptPayload($order))->toArray();
+
+            if ($dryRun) {
+                $payload = $tmsService->logDryRun($receipts);
+
+                $this->info('✓ Dry run: logged the payload for '.count($payload).' receipt(s); nothing was sent to TMS.');
+                $log->info('Daily sales check: Dry run', [
+                    'date' => $date->format('Y-m-d'),
+                    'receipt_count' => count($payload),
+                ]);
+
+                return Command::SUCCESS;
             }
 
             if ($orderCount === 0) {
                 // No finalized sales (none created, or all cancelled) — send dummy
                 $this->warn('No finalized sales for today. Sending dummy receipt to TMS...');
 
-                $dummyReceipt = $this->buildDummyReceiptPayload($today);
-                $success = $tmsService->sendReceipt($dummyReceipt);
+                $success = $tmsService->sendReceipts($receipts);
 
                 if ($success) {
                     $this->info('✓ Dummy receipt sent successfully to TMS.');
-                    Log::info('Daily sales check: Dummy receipt sent', [
-                        'date' => $today->format('Y-m-d'),
-                        'payload' => $dummyReceipt,
+                    $log->info('Daily sales check: Dummy receipt sent', [
+                        'date' => $date->format('Y-m-d'),
+                        'payload' => $receipts[0],
                     ]);
                     return Command::SUCCESS;
                 } else {
                     $this->error('✗ Failed to send dummy receipt to TMS.');
-                    Log::error('Daily sales check: Failed to send dummy receipt', [
-                        'date' => $today->format('Y-m-d'),
+                    $log->error('Daily sales check: Failed to send dummy receipt', [
+                        'date' => $date->format('Y-m-d'),
                     ]);
                     return Command::FAILURE;
                 }
             }
 
-            // Batch-send all finalized receipts for today
+            // Batch-send all finalized receipts for this date
             $this->info("Sending {$orderCount} receipt(s) to TMS...");
 
-            $receipts = $orders->map(fn (Order $order) => $tmsService->buildReceiptPayload($order))->toArray();
             $success = $tmsService->sendReceipts($receipts);
 
             if ($success) {
                 $this->info("✓ {$orderCount} receipt(s) sent successfully to TMS.");
-                Log::info('Daily sales check: Receipts sent', [
-                    'date' => $today->format('Y-m-d'),
+                $log->info('Daily sales check: Receipts sent', [
+                    'date' => $date->format('Y-m-d'),
                     'order_count' => $orderCount,
                 ]);
                 return Command::SUCCESS;
             } else {
                 $this->error('✗ Failed to send receipts to TMS.');
-                Log::error('Daily sales check: Failed to send receipts', [
-                    'date' => $today->format('Y-m-d'),
+                $log->error('Daily sales check: Failed to send receipts', [
+                    'date' => $date->format('Y-m-d'),
                     'order_count' => $orderCount,
                 ]);
                 return Command::FAILURE;
@@ -97,8 +135,8 @@ class CheckDailySalesCommand extends Command
 
         } catch (\Throwable $e) {
             $this->error("Exception: {$e->getMessage()}");
-            Log::error('Daily sales check: Exception occurred', [
-                'date' => $today->format('Y-m-d'),
+            $log->error('Daily sales check: Exception occurred', [
+                'date' => $date->format('Y-m-d'),
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
             ]);
@@ -113,7 +151,7 @@ class CheckDailySalesCommand extends Command
     {
         $settings = ShopSettings::first();
         
-        // Use current timestamp at 12:30 AM for the receipt
+        // Use 12:30 AM on the given date for the receipt
         $receiptDateTime = $date->copy()->setTime(0, 30, 0);
         
         return [

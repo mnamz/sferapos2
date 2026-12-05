@@ -81,19 +81,14 @@ class TmsReceiptService
     public function sendReceipts(array $receipts): bool
     {
         if (! $this->isEnabled()) {
-            Log::warning('TMS receipt service is disabled – missing Authorization token.');
+            Log::channel('tms')->warning('TMS receipt service is disabled – missing Authorization token.');
             return false;
         }
 
-        // Inject IsTest and ensure IsVoid is present in every receipt
-        $payload = collect($receipts)->map(function (array $receipt) {
-            return $receipt + [
-                'IsTest' => $this->isTest,
-            ];
-        })->values()->all();
+        $payload = $this->preparePayload($receipts);
 
         // Log outgoing payload for traceability (will be JSON-encoded automatically).
-        Log::info('TMS POS API Request', [
+        Log::channel('tms')->info('TMS POS API Request', [
             'endpoint' => $this->endpoint,
             'payload'  => $payload,
         ]);
@@ -108,18 +103,52 @@ class TmsReceiptService
                     'body' => json_encode($payload),
                 ]);
 
-            Log::info('TMS POS API Response', [
+            Log::channel('tms')->info('TMS POS API Response', [
                 'status' => $response->status(),
                 'body'   => $response->body(),
             ]);
 
             return $response->successful();
         } catch (\Throwable $e) {
-            Log::error('TMS POS API Exception', [
+            Log::channel('tms')->error('TMS POS API Exception', [
                 'message' => $e->getMessage(),
                 'trace'   => $e->getTraceAsString(),
             ]);
             return false;
         }
+    }
+
+    /**
+     * Log the payload that sendReceipts() would send, without sending it.
+     * Used by sales:check-daily --dry-run, so a preview never appears in the log as a real send.
+     *
+     * @param  array<int, array<string, mixed>>  $receipts
+     * @return array<int, array<string, mixed>>
+     */
+    public function logDryRun(array $receipts): array
+    {
+        $payload = $this->preparePayload($receipts);
+
+        Log::channel('tms')->info('TMS POS API Request (dry run)', [
+            'endpoint' => $this->endpoint,
+            'payload'  => $payload,
+        ]);
+
+        return $payload;
+    }
+
+    /**
+     * Inject IsTest and ensure IsVoid is present in every receipt.
+     *
+     * @param  array<int, array<string, mixed>>  $receipts
+     * @return array<int, array<string, mixed>>
+     */
+    protected function preparePayload(array $receipts): array
+    {
+        return collect($receipts)->map(function (array $receipt) {
+            return $receipt + [
+                'IsTest' => $this->isTest,
+            ];
+        })->values()->all();
     }
 }
